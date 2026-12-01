@@ -1,0 +1,18 @@
+# Runtime state — NEVER commit: session.json holds the bot token
+state/*
+!state/.gitkeep
+inbox/*
+!inbox/.gitkeep
+outbox/*
+!outbox/.gitkeep
+processed/*
+!processed/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+
+# Vendored dependency (use requirements.txt instead)
+vendor/

@@ -1,0 +1,4 @@
+# Only used to render the login QR code as a PNG.
+# Everything else in ilink.py is Python standard library only.
+# File sending additionally shells out to the `openssl` CLI.
+qrcode==8.2

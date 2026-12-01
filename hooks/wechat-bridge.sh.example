@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$HATCH_HOOK_RUNTIME"
+
+BRIDGE="$HOME/workspace/wechat-ilink-bridge"
+SESSION="$BRIDGE/state/session.json"
+EXPIRED="$BRIDGE/state/session_expired"
+NOTIFIED="$HOME/hooks/state/wechat-bridge.expired-notified"
+
+# Not logged in yet: nothing to do.
+if [[ ! -f "$SESSION" ]]; then
+  silent "not_logged_in" '{}'
+  exit 0
+fi
+
+# Login expired: tell the user once per expiry event.
+if [[ -f "$EXPIRED" ]]; then
+  if [[ ! -f "$NOTIFIED" || "$EXPIRED" -nt "$NOTIFIED" ]]; then
+    if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
+      touch "$NOTIFIED"
+    fi
+    wake "session_expired" '{"reason":"wechat_login_expired"}'
+    exit 0
+  fi
+  silent "expired_already_notified" '{}'
+  exit 0
+fi
+
+# Keep the daemon alive (no user systemd in this environment, so this
+# periodic check doubles as the supervisor).
+if ! pgrep -f "^python3 .*ilink\.py daemon" >/dev/null 2>&1; then
+  if [[ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]]; then
+    setsid nohup python3 "$BRIDGE/ilink.py" daemon >>"$BRIDGE/logs/daemon.log" 2>&1 &
+    log "daemon_started" '{}'
+  fi
+fi
+
+# Any pending inbox messages?
+count=$(find "$BRIDGE/inbox" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [[ "$count" -gt 0 ]]; then
+  wake "new_wechat_messages" "{\"count\": $count}"
+  exit 0
+fi
+
+silent "no_new_messages" "{\"count\": 0}"
