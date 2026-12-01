@@ -4,10 +4,12 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
 import unittest
+import wave
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -95,7 +97,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         CAPTURED.append((self.path, dict(self.headers), None))
-        if "get_qrcode_status" in self.path:
+        if self.path.startswith("/download"):
+            # CDN download: raw AES ciphertext bytes keyed by
+            # encrypted_query_param, exactly as the real CDN serves.
+            from urllib.parse import parse_qs, urlparse
+            param = parse_qs(urlparse(self.path).query).get(
+                "encrypted_query_param", [""])[0]
+            blob = Handler.DOWNLOAD_BLOBS.get(param)
+            if blob is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+        elif "get_qrcode_status" in self.path:
             idx = min(Handler.qr_calls, len(QR_STATUS_SEQUENCE) - 1)
             Handler.qr_calls += 1
             self._json(QR_STATUS_SEQUENCE[idx])
@@ -104,6 +123,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 Handler.qr_calls = 0
+Handler.DOWNLOAD_BLOBS = {}
 
 
 class BridgeTest(unittest.TestCase):
@@ -120,6 +140,7 @@ class BridgeTest(unittest.TestCase):
             pass
         ilink.STATE_DIR = os.path.join(cls.tmp, "state")
         ilink.INBOX_DIR = os.path.join(cls.tmp, "inbox")
+        ilink.INBOX_MEDIA_DIR = os.path.join(cls.tmp, "inbox_media")
         ilink.OUTBOX_DIR = os.path.join(cls.tmp, "outbox")
         ilink.PROCESSED_DIR = os.path.join(cls.tmp, "processed")
         ilink.SESSION_FILE = os.path.join(ilink.STATE_DIR, "session.json")
@@ -304,6 +325,249 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(ilink.flush_outbox(session), 0)
         self.assertIn("bad.json", os.listdir(ilink.OUTBOX_DIR))
         os.remove(os.path.join(ilink.OUTBOX_DIR, "bad.json"))
+
+    def test_9_partial_failure_does_not_resend_text(self):
+        # Regression: the 2026-12-01 23:00 paper push re-sent its text
+        # caption five times because the file part kept failing and the
+        # whole outbox entry was retried from scratch.
+        session = ilink.load_session()
+        path = self._write_tmp_file("doc.txt", b"hello")
+        outbox_path = os.path.join(ilink.OUTBOX_DIR, "p1.json")
+        with open(outbox_path, "w") as f:
+            json.dump({"text": "说明", "file": path}, f)
+        real_send_file = ilink.send_file
+
+        def boom(*a, **k):
+            raise RuntimeError("connection dropped")
+
+        ilink.send_file = boom
+        try:
+            before = len(CAPTURED)
+            self.assertEqual(ilink.flush_outbox(session), 0)
+        finally:
+            ilink.send_file = real_send_file
+        sends = [c for c in CAPTURED[before:] if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)  # only the text went out
+        self.assertEqual(sends[0][2]["msg"]["item_list"],
+                         [{"type": 1, "text_item": {"text": "说明"}}])
+        with open(outbox_path) as f:
+            saved = json.load(f)
+        self.assertTrue(saved.get("_text_sent"))
+        self.assertFalse(saved.get("_file_sent"))
+        # Simulate the retry window passing; the retry must send only
+        # the file, not the text again.
+        saved["_last_attempt"] = 0
+        with open(outbox_path, "w") as f:
+            json.dump(saved, f)
+        before = len(CAPTURED)
+        self.assertEqual(ilink.flush_outbox(session), 1)
+        sends = [c for c in CAPTURED[before:] if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][2]["msg"]["item_list"][0]["type"], 4)
+        self.assertEqual(os.listdir(ilink.OUTBOX_DIR), [])
+        self.assertIn("out-p1.json", os.listdir(ilink.PROCESSED_DIR))
+
+    def _write_wav(self, name="tone.wav", seconds=0.25, rate=8000):
+        path = os.path.join(self.tmp, name)
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(b"\x00\x00" * int(rate * seconds))
+        return path
+
+    def test_9a_inbound_media_downloaded_decrypted_saved(self):
+        # One poll carrying an image (raw-bytes aes_key), a file
+        # (hex-string aes_key) and a voice (hex-string aes_key, SILK):
+        # all three must be downloaded, decrypted and saved, with the
+        # inbox JSON pointing at the saved files.
+        session = ilink.load_session()
+        img_key = bytes(range(16))
+        img_plain = b"\xff\xd8\xff" + b"fake-jpeg-body" * 4
+        Handler.DOWNLOAD_BLOBS["img-param"] = ilink._aes_ecb_crypt(
+            img_plain, img_key)
+        file_key = bytes(range(16, 32))
+        file_plain = b"%PDF-fake-content"
+        Handler.DOWNLOAD_BLOBS["file-param"] = ilink._aes_ecb_crypt(
+            file_plain, file_key)
+        silk_plain = b"#!SILK_V3" + b"\x00" * 40
+        Handler.DOWNLOAD_BLOBS["voice-param"] = ilink._aes_ecb_crypt(
+            silk_plain, file_key)
+        hex_key_b64 = base64.b64encode(file_key.hex().encode()).decode()
+        msgs = [{
+            "message_id": 101, "message_type": 1,
+            "from_user_id": "owner@im.wechat", "context_token": "ctx-1",
+            "item_list": [{"type": 2, "image_item": {"media": {
+                "encrypt_query_param": "img-param",
+                "aes_key": base64.b64encode(img_key).decode(),
+                "encrypt_type": 1}}}],
+        }, {
+            "message_id": 102, "message_type": 1,
+            "from_user_id": "owner@im.wechat", "context_token": "ctx-1",
+            "item_list": [{"type": 4, "file_item": {
+                "file_name": "doc.pdf",
+                "media": {"encrypt_query_param": "file-param",
+                          "aes_key": hex_key_b64, "encrypt_type": 1}}}],
+        }, {
+            "message_id": 103, "message_type": 1,
+            "from_user_id": "owner@im.wechat", "context_token": "ctx-1",
+            "item_list": [{"type": 3, "voice_item": {
+                "text": "语音转文字",
+                "media": {"encrypt_query_param": "voice-param",
+                          "aes_key": hex_key_b64, "encrypt_type": 1}}}],
+        }]
+        real_get_updates = ilink.get_updates
+        ilink.get_updates = lambda s, c: {
+            "ret": 0, "get_updates_buf": "cursor-2", "msgs": msgs}
+        try:
+            self.assertEqual(ilink.poll_once(session), 3)
+        finally:
+            ilink.get_updates = real_get_updates
+        records = {}
+        for n in os.listdir(ilink.INBOX_DIR):
+            if n.endswith(".json"):
+                with open(os.path.join(ilink.INBOX_DIR, n)) as f:
+                    rec = json.load(f)
+                records[rec["message_id"]] = (n, rec)
+        img_name, img_rec = records["101"]
+        self.assertEqual(len(img_rec["media_files"]), 1)
+        img_path = img_rec["media_files"][0]
+        self.assertTrue(img_path.endswith("-0.jpg"))
+        with open(img_path, "rb") as f:
+            self.assertEqual(f.read(), img_plain)
+        self.assertIn("[image]", img_rec["text"])
+        self.assertIn(img_path, img_rec["text"])
+        _, file_rec = records["102"]
+        self.assertTrue(file_rec["media_files"][0].endswith("-0.pdf"))
+        with open(file_rec["media_files"][0], "rb") as f:
+            self.assertEqual(f.read(), file_plain)
+        _, voice_rec = records["103"]
+        self.assertTrue(voice_rec["media_files"][0].endswith("-0.silk"))
+        with open(voice_rec["media_files"][0], "rb") as f:
+            self.assertEqual(f.read(), silk_plain)
+        self.assertIn("语音转文字", voice_rec["text"])
+        # Clean up so no other test sees these inbox records.
+        for n, _rec in records.values():
+            os.remove(os.path.join(ilink.INBOX_DIR, n))
+
+    def test_9b_inbound_media_failure_keeps_message(self):
+        # A 404 download must not lose the message or break the poll.
+        session = ilink.load_session()
+        msgs = [{
+            "message_id": 104, "message_type": 1,
+            "from_user_id": "owner@im.wechat", "context_token": "ctx-1",
+            "item_list": [{"type": 2, "image_item": {"media": {
+                "encrypt_query_param": "missing-param",
+                "aes_key": base64.b64encode(bytes(16)).decode(),
+                "encrypt_type": 1}}}],
+        }]
+        real_get_updates = ilink.get_updates
+        ilink.get_updates = lambda s, c: {
+            "ret": 0, "get_updates_buf": "cursor-2", "msgs": msgs}
+        try:
+            self.assertEqual(ilink.poll_once(session), 1)
+        finally:
+            ilink.get_updates = real_get_updates
+        for n in os.listdir(ilink.INBOX_DIR):
+            if n.endswith(".json"):
+                with open(os.path.join(ilink.INBOX_DIR, n)) as f:
+                    rec = json.load(f)
+                if rec["message_id"] == "104":
+                    self.assertEqual(rec["media_files"], [])
+                    self.assertIn("[image]", rec["text"])
+                    os.remove(os.path.join(ilink.INBOX_DIR, n))
+
+    def test_9c_send_image_cli_alias(self):
+        path = self._write_tmp_file("photo.jpg", b"\xff\xd8\xff" + b"y" * 50)
+        before = len(CAPTURED)
+        self.assertEqual(
+            ilink.cmd_send_file.__name__, "cmd_send_file")  # alias target
+        rc = ilink.main(["ilink.py", "send-image",
+                         "owner@im.wechat", path])
+        self.assertEqual(rc, 0)
+        new = CAPTURED[before:]
+        up = [c for c in new if "getuploadurl" in c[0]][0][2]
+        self.assertEqual(up["media_type"], 1)  # IMAGE
+        sends = [c for c in new if "sendmessage" in c[0]]
+        item = sends[0][2]["msg"]["item_list"][0]
+        self.assertEqual(item["type"], 2)
+        self.assertIn("image_item", item)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "ffmpeg/ffprobe not available")
+    def test_9d_send_voice_structure_and_transcode(self):
+        # A WAV input is transcoded to MP3 and sent as a voice_item:
+        # getuploadurl media_type 4, item type 3, encode_type 7 (mp3),
+        # 24 kHz mono, playtime in milliseconds.
+        session = ilink.load_session()
+        path = self._write_wav()
+        before = len(CAPTURED)
+        ilink.send_voice(session, "owner@im.wechat", path, "ctx-1")
+        new = CAPTURED[before:]
+        up = [c for c in new if "getuploadurl" in c[0]]
+        self.assertEqual(len(up), 1)
+        req = up[0][2]
+        self.assertEqual(req["media_type"], 4)  # VOICE
+        cdn = [c for c in new if c[0].startswith("/upload")]
+        self.assertEqual(len(cdn), 1)
+        uploaded_mp3 = ilink._aes_ecb_crypt(
+            cdn[0][2], bytes.fromhex(req["aeskey"]), decrypt=True)
+        # MP3 frame sync or ID3 tag: proves the payload really is MP3.
+        self.assertTrue(uploaded_mp3[:3] == b"ID3"
+                        or uploaded_mp3[:2] in (b"\xff\xfb", b"\xff\xf3",
+                                                 b"\xff\xf2"))
+        sends = [c for c in new if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)
+        item = sends[0][2]["msg"]["item_list"][0]
+        self.assertEqual(item["type"], 3)
+        voice = item["voice_item"]
+        self.assertEqual(voice["encode_type"], 7)  # mp3
+        self.assertEqual(voice["bits_per_sample"], 16)
+        self.assertEqual(voice["sample_rate"], 24000)
+        self.assertTrue(150 <= voice["playtime"] <= 800)  # ~0.25 s + padding
+        self.assertEqual(voice["media"]["encrypt_query_param"], "dl-param-1")
+        self.assertEqual(
+            voice["media"]["aes_key"],
+            base64.b64encode(req["aeskey"].encode("ascii")).decode())
+        self.assertEqual(voice["media"]["encrypt_type"], 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "ffmpeg/ffprobe not available")
+    def test_9e_outbox_voice_partial_progress(self):
+        # Like test_9 for files: when the voice part fails, the retry
+        # must not re-send the text that already went out.
+        session = ilink.load_session()
+        path = self._write_wav("voice2.wav")
+        outbox_path = os.path.join(ilink.OUTBOX_DIR, "v1.json")
+        with open(outbox_path, "w") as f:
+            json.dump({"text": "语音说明", "voice": path}, f)
+        real_send_voice = ilink.send_voice
+
+        def boom(*a, **k):
+            raise RuntimeError("connection dropped")
+
+        ilink.send_voice = boom
+        try:
+            before = len(CAPTURED)
+            self.assertEqual(ilink.flush_outbox(session), 0)
+        finally:
+            ilink.send_voice = real_send_voice
+        sends = [c for c in CAPTURED[before:] if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)  # only the text went out
+        with open(outbox_path) as f:
+            saved = json.load(f)
+        self.assertTrue(saved.get("_text_sent"))
+        self.assertFalse(saved.get("_voice_sent"))
+        saved["_last_attempt"] = 0
+        with open(outbox_path, "w") as f:
+            json.dump(saved, f)
+        before = len(CAPTURED)
+        self.assertEqual(ilink.flush_outbox(session), 1)
+        sends = [c for c in CAPTURED[before:] if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0][2]["msg"]["item_list"][0]["type"], 3)
+        self.assertEqual(os.listdir(ilink.OUTBOX_DIR), [])
+        self.assertIn("out-v1.json", os.listdir(ilink.PROCESSED_DIR))
 
 
 if __name__ == "__main__":

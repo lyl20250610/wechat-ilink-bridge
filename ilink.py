@@ -55,6 +55,24 @@ Protocol notes (verified against the official package source):
   The AES key is generated locally per file (never derived from the
   session token); encryption uses the `openssl` CLI (no new Python
   dependency) via `openssl enc -aes-128-ecb -K <hexkey>`.
+- Media download (pic-decrypt.ts / cdn-url.ts / media-download.ts):
+  GET media.full_url when present, else
+  {cdn_base}/download?encrypted_query_param=<param>; the body is the
+  AES-128-ECB ciphertext. CDNMedia.aes_key parsing is encoding-tolerant:
+  base64 -> 16 raw bytes is the key itself (images); base64 -> 32 ASCII
+  hex chars means parse the hex (file / voice / video). An image item's
+  own `aeskey` field (hex string) wins over media.aes_key when present.
+  An image with no key at all is stored unencrypted (plain download).
+  Received voice is SILK (encode_type 6, 24 kHz); it is stored raw —
+  no SILK decoder exists in this environment.
+- Voice send: the official package never sends voice, but the proto
+  (api/types.ts) defines it: upload with media_type 4, then sendmessage
+  {type 3, voice_item: {media, encode_type, bits_per_sample,
+  sample_rate, playtime (ms)}}. encode_type: 1 pcm / 4 speex / 5 amr /
+  6 silk / 7 mp3 / 8 ogg-speex. ffmpeg here has no SILK encoder, so
+  non-SILK input is transcoded to mono 24 kHz MP3 (encode_type 7) with
+  ffmpeg and the duration is probed with ffprobe; a .silk input is
+  uploaded as-is (encode_type 6).
 - Headers: iLink-App-Id "bot", iLink-App-ClientVersion as uint32
   (major<<16 | minor<<8 | patch of the official channel version),
   AuthorizationType: ilink_bot_token, X-WECHAT-UIN = base64 of a random
@@ -70,6 +88,7 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -83,6 +102,7 @@ STATE_DIR = os.path.join(BRIDGE_HOME, "state")
 INBOX_DIR = os.path.join(BRIDGE_HOME, "inbox")
 OUTBOX_DIR = os.path.join(BRIDGE_HOME, "outbox")
 PROCESSED_DIR = os.path.join(BRIDGE_HOME, "processed")
+INBOX_MEDIA_DIR = os.path.join(BRIDGE_HOME, "inbox_media")
 
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
 # Weixin CDN base for media uploads (official default; override with
@@ -92,7 +112,15 @@ CDN_BASE_URL = os.environ.get(
 MEDIA_TYPE_IMAGE = 1
 MEDIA_TYPE_VIDEO = 2
 MEDIA_TYPE_FILE = 3
+MEDIA_TYPE_VOICE = 4
+# Official cap for one downloaded media file (media-download.ts).
+INBOUND_MEDIA_MAX_BYTES = 100 * 1024 * 1024
+# VoiceItem.encode_type values (api/types.ts).
+VOICE_ENCODE_SILK = 6
+VOICE_ENCODE_MP3 = 7
+VOICE_SAMPLE_RATE = 24000  # official default for Weixin voice
 CDN_UPLOAD_MAX_RETRIES = 3
+OUTBOX_RETRY_SECS = 45  # min seconds between retries of one outbox reply
 FIXED_LOGIN_BASE_URL = os.environ.get("ILINK_BASE_URL", DEFAULT_BASE_URL)
 CHANNEL_VERSION = "2.4.10"  # official @tencent-weixin/openclaw-weixin version
 BOT_AGENT = "Muse/1.0 (wechat-ilink-bridge)"
@@ -180,7 +208,8 @@ BENIGN_POLL_ERRORS = (
 # ---------------------------------------------------------------- session ---
 
 def _ensure_dirs() -> None:
-    for d in (STATE_DIR, INBOX_DIR, OUTBOX_DIR, PROCESSED_DIR):
+    for d in (STATE_DIR, INBOX_DIR, OUTBOX_DIR, PROCESSED_DIR,
+              INBOX_MEDIA_DIR):
         os.makedirs(d, exist_ok=True)
 
 
@@ -515,10 +544,13 @@ def _post_octet_stream(url: str, body: bytes) -> str:
 
 
 def upload_file_to_cdn(session: dict, file_path: str,
-                       to_user_id: str) -> dict:
+                       to_user_id: str,
+                       media_type: int | None = None) -> dict:
     """Official upload pipeline: read -> hash -> getuploadurl -> encrypt
     -> CDN upload. Returns filekey, download param, aeskey (hex),
-    plaintext/ciphertext sizes and the media type."""
+    plaintext/ciphertext sizes and the media type. `media_type` forces
+    the getuploadurl media type (voice uploads pass MEDIA_TYPE_VOICE:
+    an .mp3 would otherwise be classified as a plain file)."""
     with open(file_path, "rb") as f:
         plaintext = f.read()
     rawsize = len(plaintext)
@@ -526,7 +558,8 @@ def upload_file_to_cdn(session: dict, file_path: str,
     filesize = _aes_ecb_padded_size(rawsize)
     filekey = secrets.token_hex(16)
     aeskey = secrets.token_bytes(16)
-    media_type = _media_type_for(file_path)
+    if media_type is None:
+        media_type = _media_type_for(file_path)
     resp = get_upload_url(session, filekey, media_type, to_user_id,
                           rawsize, rawfilemd5, filesize, aeskey.hex())
     ciphertext = _aes_ecb_crypt(plaintext, aeskey)
@@ -546,19 +579,24 @@ def upload_file_to_cdn(session: dict, file_path: str,
     }
 
 
-def _media_item(uploaded: dict, file_name: str) -> dict:
-    """The sendmessage media item for one uploaded file.
+def _media_ref(uploaded: dict) -> dict:
+    """The CDNMedia reference for one uploaded file.
 
     Note the official quirk: media.aes_key is the base64 encoding of the
     aeskey *hex string* bytes (Buffer.from(hexString).toString("base64")),
     not of the raw 16 key bytes.
     """
-    media = {
+    return {
         "encrypt_query_param": uploaded["download_param"],
         "aes_key": base64.b64encode(
             uploaded["aeskey_hex"].encode("ascii")).decode(),
         "encrypt_type": 1,
     }
+
+
+def _media_item(uploaded: dict, file_name: str) -> dict:
+    """The sendmessage media item for one uploaded file."""
+    media = _media_ref(uploaded)
     if uploaded["media_type"] == MEDIA_TYPE_IMAGE:
         return {"type": 2,
                 "image_item": {"media": media,
@@ -585,6 +623,100 @@ def send_file(session: dict, to_user_id: str, file_path: str,
     return _send_msg(session, to_user_id, item, context_token)
 
 
+# ------------------------------------------------------------ voice send ---
+
+def _probe_audio(file_path: str) -> tuple[int, int]:
+    """(duration_ms, sample_rate) via ffprobe; (0, 0) when unknown."""
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-show_entries", "stream=sample_rate:format=duration",
+             "-of", "json", file_path],
+            capture_output=True, timeout=30)
+        info = json.loads(proc.stdout.decode("utf-8", "replace"))
+        duration_ms = int(float(info["format"]["duration"]) * 1000)
+        sample_rate = int(info["streams"][0]["sample_rate"])
+        return duration_ms, sample_rate
+    except Exception:
+        return 0, 0
+
+
+def _prepare_voice_file(audio_path: str) -> tuple[str, int, int, int, bool]:
+    """Normalize an audio file for a voice_item.
+
+    Returns (path_to_upload, encode_type, sample_rate, playtime_ms,
+    is_temporary). A .silk file is uploaded as-is (encode_type 6,
+    official 24 kHz default; ffprobe cannot read SILK here, so its
+    playtime stays 0 = unknown). An .mp3 is uploaded as-is
+    (encode_type 7). Anything else is transcoded with ffmpeg to mono
+    24 kHz MP3 — this environment's ffmpeg has libmp3lame but no SILK
+    encoder — into a temporary file the caller must delete.
+    """
+    ext = os.path.splitext(audio_path)[1].lower()
+    if ext == ".silk":
+        return audio_path, VOICE_ENCODE_SILK, VOICE_SAMPLE_RATE, 0, False
+    if ext == ".mp3":
+        playtime, rate = _probe_audio(audio_path)
+        return (audio_path, VOICE_ENCODE_MP3,
+                rate or VOICE_SAMPLE_RATE, playtime, False)
+    fd, tmp_path = tempfile.mkstemp(suffix=".mp3", prefix="voice-")
+    os.close(fd)
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", audio_path,
+         "-ac", "1", "-ar", str(VOICE_SAMPLE_RATE),
+         "-codec:a", "libmp3lame", "-b:a", "32k", tmp_path],
+        capture_output=True, timeout=120)
+    if proc.returncode != 0:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"ffmpeg voice transcode failed: "
+            f"{proc.stderr.decode('utf-8', 'replace').strip()}")
+    playtime, rate = _probe_audio(tmp_path)
+    return (tmp_path, VOICE_ENCODE_MP3,
+            rate or VOICE_SAMPLE_RATE, playtime, True)
+
+
+def send_voice(session: dict, to_user_id: str, audio_path: str,
+               context_token: str | None = None,
+               text: str | None = None) -> dict:
+    """Upload an audio file and send it as a voice message.
+
+    The official package defines the voice proto but never sends voice;
+    the item below follows api/types.ts VoiceItem: media ref plus
+    encode_type, bits_per_sample (16), sample_rate (Hz) and playtime
+    (milliseconds). The upload uses getuploadurl media_type 4 (VOICE).
+    A text caption, if given, is sent first as its own message, exactly
+    like send_file.
+    """
+    if text:
+        send_text(session, to_user_id, text, context_token)
+    upload_path, encode_type, sample_rate, playtime, is_tmp = \
+        _prepare_voice_file(audio_path)
+    try:
+        uploaded = upload_file_to_cdn(session, upload_path, to_user_id,
+                                      media_type=MEDIA_TYPE_VOICE)
+    finally:
+        if is_tmp:
+            try:
+                os.remove(upload_path)
+            except OSError:
+                pass
+    item = {
+        "type": 3,
+        "voice_item": {
+            "media": _media_ref(uploaded),
+            "encode_type": encode_type,
+            "bits_per_sample": 16,
+            "sample_rate": sample_rate,
+            "playtime": playtime,
+        },
+    }
+    return _send_msg(session, to_user_id, item, context_token)
+
+
 def _extract_text(msg: dict) -> str:
     parts = []
     for item in msg.get("item_list") or []:
@@ -602,6 +734,133 @@ def _extract_text(msg: dict) -> str:
         elif itype == 5:
             parts.append("[video]")
     return "\n".join(p for p in parts if p)
+
+
+# --------------------------------------------------------- media receive ---
+
+def _parse_inbound_aes_key(aes_key_b64: str) -> bytes:
+    """Parse a received CDNMedia.aes_key (pic-decrypt.ts parseAesKey).
+
+    Two encodings exist in the wild: base64 of the raw 16 key bytes
+    (images), and base64 of the 32-char hex string of the key
+    (file / voice / video) — the second form must be hex-parsed after
+    base64-decoding to recover the actual key.
+    """
+    decoded = base64.b64decode(aes_key_b64)
+    if len(decoded) == 16:
+        return decoded
+    if len(decoded) == 32:
+        try:
+            hex_text = decoded.decode("ascii")
+            key = bytes.fromhex(hex_text)
+        except (UnicodeDecodeError, ValueError):
+            key = b""
+        if len(key) == 16:
+            return key
+    raise ValueError(
+        f"aes_key must decode to 16 raw bytes or a 32-char hex string, "
+        f"got {len(decoded)} bytes")
+
+
+def _cdn_download_url(encrypt_query_param: str,
+                      full_url: str | None = None) -> str:
+    """media.full_url wins; otherwise build the download URL exactly as
+    the official client does (cdn-url.ts, fallback enabled upstream)."""
+    full = (full_url or "").strip()
+    if full:
+        return full
+    if not encrypt_query_param:
+        raise ValueError("media has neither full_url nor encrypt_query_param")
+    return (f"{CDN_BASE_URL}/download?encrypted_query_param="
+            f"{urllib.parse.quote(encrypt_query_param)}")
+
+
+def _fetch_cdn_bytes(url: str) -> bytes:
+    """Plain GET of CDN bytes (no auth headers, like the official fetch)."""
+    req = urllib.request.Request(url, method="GET")
+    with _OPENER.open(req, timeout=30) as resp:
+        data = resp.read(INBOUND_MEDIA_MAX_BYTES + 1)
+    if len(data) > INBOUND_MEDIA_MAX_BYTES:
+        raise RuntimeError("inbound media exceeds the 100 MB cap")
+    return data
+
+
+def _sniff_image_ext(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:2] == b"BM":
+        return ".bmp"
+    return ".jpg"  # task default when the format is unclear
+
+
+def _download_item_media(message_id: str, index: int, item: dict) -> str | None:
+    """Download + decrypt one inbound media item into INBOX_MEDIA_DIR.
+
+    Mirrors media-download.ts: image (type 2), voice (type 3, stored as
+    raw SILK), file (type 4, keeps the sender's file name extension) and
+    video (type 5, .mp4). Returns the saved absolute path, or None for
+    non-media items / items without a media reference. Raises on
+    download or decrypt failure; the caller logs and carries on.
+    """
+    itype = item.get("type")
+    sub_key = {2: "image_item", 3: "voice_item",
+               4: "file_item", 5: "video_item"}.get(itype)
+    if not sub_key:
+        return None
+    sub = item.get(sub_key) or {}
+    media = sub.get("media") or {}
+    if not media.get("encrypt_query_param") and not media.get("full_url"):
+        return None
+    _ensure_dirs()
+    url = _cdn_download_url(media.get("encrypt_query_param") or "",
+                            media.get("full_url"))
+    # Key sources, in the official order: an image item's own `aeskey`
+    # hex field wins; otherwise CDNMedia.aes_key (either encoding).
+    key = None
+    if itype == 2 and sub.get("aeskey"):
+        key = bytes.fromhex(sub["aeskey"])
+    elif media.get("aes_key"):
+        key = _parse_inbound_aes_key(media["aes_key"])
+    # The CDN drops connections often enough that a single attempt
+    # loses media outright — and a silently truncated body only shows
+    # up as a decrypt failure — so fetch + validate + decrypt are all
+    # inside the retry loop.
+    data = None
+    last_exc = None
+    for _attempt in range(3):
+        try:
+            raw = _fetch_cdn_bytes(url)
+            if key and len(raw) % 16:
+                raise ValueError("truncated ciphertext")
+            data = _aes_ecb_crypt(raw, key, decrypt=True) if key else raw
+            break
+        except Exception as exc:  # noqa: BLE001 - retried below
+            last_exc = exc
+            data = None
+            time.sleep(2)
+    if data is None:
+        raise last_exc
+    if itype == 2:
+        ext = _sniff_image_ext(data)
+    elif itype == 3:
+        ext = ".silk"
+    elif itype == 4:
+        ext = os.path.splitext(sub.get("file_name") or "")[1].lower() or ".bin"
+    else:
+        ext = ".mp4"
+    safe_id = "".join(c for c in str(message_id) if c.isalnum() or c in "-_")
+    path = os.path.join(INBOX_MEDIA_DIR, f"{safe_id or 'msg'}-{index}{ext}")
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+    return path
 
 
 def _touch_heartbeat() -> None:
@@ -646,14 +905,33 @@ def poll_once(session: dict) -> int:
             continue  # only the account that scanned (the owner) is served
         if msg.get("context_token") and sender:
             _save_context(sender, msg["context_token"])
+        message_id = str(msg.get("message_id") or "")
+        # Download any media items (image / voice / file / video) to
+        # inbox_media/. A failed download is logged and the message is
+        # still recorded — media must never break polling.
+        media_files = []
+        for idx, item in enumerate(msg.get("item_list") or []):
+            try:
+                saved = _download_item_media(message_id, idx, item)
+            except Exception as exc:
+                print(f"media download failed for msg {message_id} "
+                      f"item {idx}: {exc}", file=sys.stderr)
+                saved = None
+            if saved:
+                media_files.append(saved)
+        text = _extract_text(msg)
+        for saved in media_files:
+            text += f"\n[media file: {saved}]"
         record = {
-            "message_id": str(msg.get("message_id") or ""),
+            "message_id": message_id,
             "from_user_id": sender,
-            "text": _extract_text(msg),
+            "text": text,
             "context_token": msg.get("context_token"),
             "create_time_ms": msg.get("create_time_ms"),
             "received_at": time.time(),
             "raw_item_types": [i.get("type") for i in msg.get("item_list") or []],
+            "media_files": media_files,
+            "raw_items": msg.get("item_list") or [],
         }
         name = f"{int(time.time() * 1000)}-{record['message_id'] or secrets.token_hex(4)}.json"
         tmp = os.path.join(INBOX_DIR, name + ".tmp")
@@ -672,14 +950,32 @@ def _resolve_outbox_file(file_path: str) -> str:
     return os.path.join(BRIDGE_HOME, file_path)
 
 
+def _save_outbox_reply(path: str, reply: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(reply, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
 def flush_outbox(session: dict) -> int:
-    """Send every outbox/*.json reply. Returns number sent.
+    """Send every outbox/*.json reply. Returns number completed.
 
     A reply with a "file" field sends that local file (upload + media
     item); an optional "text" in the same JSON is sent first as its own
-    text message, mirroring the official client. A reply without "file"
-    is text-only, as before. A reply whose file does not exist is left
-    in outbox/ (not moved to processed/) and reported on stderr.
+    text message, mirroring the official client. A reply with a "voice"
+    field sends that local audio file as a voice message after the
+    text and file parts. A reply without "file"/"voice" is text-only,
+    as before. A reply whose file/voice does not exist is left in
+    outbox/ (not moved to processed/) and reported on stderr.
+
+    Progress is tracked inside the reply JSON itself ("_text_sent" /
+    "_file_sent" / "_voice_sent"): each part is marked right after it
+    succeeds, so a
+    retry after a partial failure only sends the parts that are still
+    missing — the user never receives the same part twice just because
+    a later part failed. Retries of an incomplete reply are throttled
+    to one attempt per OUTBOX_RETRY_SECS so a flaky connection cannot
+    turn into a burst of attempts.
     """
     _ensure_dirs()
     sent = 0
@@ -695,24 +991,50 @@ def flush_outbox(session: dict) -> int:
         to = reply.get("to_user_id") or session.get("ilink_user_id")
         text = reply.get("text", "")
         file_path = reply.get("file")
-        if not to or (not text and not file_path):
+        voice_path = reply.get("voice")
+        if not to or (not text and not file_path and not voice_path):
             continue
         if file_path and not os.path.exists(_resolve_outbox_file(file_path)):
             print(f"send failed for {name}: file not found: {file_path}",
                   file=sys.stderr)
             continue
+        if voice_path and not os.path.exists(
+                _resolve_outbox_file(voice_path)):
+            print(f"send failed for {name}: voice file not found: "
+                  f"{voice_path}", file=sys.stderr)
+            continue
+        now = time.time()
+        if now - float(reply.get("_last_attempt") or 0) < OUTBOX_RETRY_SECS:
+            continue
+        reply["_last_attempt"] = now
+        try:
+            _save_outbox_reply(path, reply)
+        except OSError:
+            pass
         context = reply.get("context_token") or _load_context(to)
         try:
-            if file_path:
-                send_file(session, to, _resolve_outbox_file(file_path),
-                          context, text or None)
-            else:
+            if text and not reply.get("_text_sent"):
                 send_text(session, to, text, context)
+                reply["_text_sent"] = True
+                _save_outbox_reply(path, reply)
+            if file_path and not reply.get("_file_sent"):
+                send_file(session, to, _resolve_outbox_file(file_path),
+                          context, None)
+                reply["_file_sent"] = True
+                _save_outbox_reply(path, reply)
+            if voice_path and not reply.get("_voice_sent"):
+                send_voice(session, to, _resolve_outbox_file(voice_path),
+                           context, None)
+                reply["_voice_sent"] = True
+                _save_outbox_reply(path, reply)
         except Exception as exc:
             print(f"send failed for {name}: {exc}", file=sys.stderr)
             continue
-        os.replace(path, os.path.join(PROCESSED_DIR, "out-" + name))
-        sent += 1
+        if (not text or reply.get("_text_sent")) and \
+                (not file_path or reply.get("_file_sent")) and \
+                (not voice_path or reply.get("_voice_sent")):
+            os.replace(path, os.path.join(PROCESSED_DIR, "out-" + name))
+            sent += 1
     return sent
 
 
@@ -787,6 +1109,19 @@ def cmd_send_file(to_user_id: str, file_path: str) -> int:
     return 0
 
 
+def cmd_send_voice(to_user_id: str, audio_path: str) -> int:
+    session = load_session()
+    if not session:
+        print("error: no session, run login first", file=sys.stderr)
+        return 1
+    if not os.path.exists(audio_path):
+        print(f"error: file not found: {audio_path}", file=sys.stderr)
+        return 1
+    send_voice(session, to_user_id, audio_path, _load_context(to_user_id))
+    print("SEND_VOICE_OK")
+    return 0
+
+
 def cmd_status() -> int:
     session = load_session()
     _ensure_dirs()
@@ -828,6 +1163,19 @@ def main(argv: list[str]) -> int:
                   file=sys.stderr)
             return 2
         return cmd_send_file(argv[2], " ".join(argv[3:]))
+    if cmd == "send-image":
+        # Alias of send-file: an image path routes to image_item there.
+        if len(argv) < 4:
+            print("usage: ilink.py send-image <to_user_id> <image_path>",
+                  file=sys.stderr)
+            return 2
+        return cmd_send_file(argv[2], " ".join(argv[3:]))
+    if cmd == "send-voice":
+        if len(argv) < 4:
+            print("usage: ilink.py send-voice <to_user_id> <audio_path>",
+                  file=sys.stderr)
+            return 2
+        return cmd_send_voice(argv[2], " ".join(argv[3:]))
     if cmd == "status":
         return cmd_status()
     print(f"unknown command: {cmd}", file=sys.stderr)

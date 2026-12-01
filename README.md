@@ -37,11 +37,27 @@ npm 包 `@tencent-weixin/openclaw-weixin` v2.4.10（MIT，Tencent）的公开协
     getuploadurl 取上传地址 → 上传到微信 CDN → sendmessage 发文件项。
     按扩展名分流：图片（image/*）走 image_item、视频（video/*）走
     video_item，其余走 file_item。无额外依赖，加密用系统 `openssl` 命令行。
+  - `python3 ilink.py send-image <to_user_id> <图片路径>` — 发图片，
+    就是 `send-file` 的别名（图片路径在 send-file 里本就走 image_item）。
+  - `python3 ilink.py send-voice <to_user_id> <音频路径>` — 发语音消息：
+    getuploadurl 用 media_type 4，sendmessage 发 voice_item
+    （encode_type / sample_rate / playtime 按官方 proto）。本机 ffmpeg
+    没有 SILK 编码器：`.silk` 文件原样发（encode_type 6），`.mp3` 原样发
+    （encode_type 7），其余格式先用 ffmpeg 转成单声道 24 kHz MP3 再发，
+    时长用 ffprobe 探测。收到的语音是 SILK，只存原始 .silk 文件不转码。
+    ⚠️ 平台限制（2026-12-01 实测）：网关会接受语音 sendmessage 并返回
+    message_id，但客户端永远收不到——MP3 语音、把主人原生的 SILK 语音
+    按原参数回发，三种方式都一样。iLink/ClawBot 通道不投递机器人发的
+    语音气泡（官方包本身也从不发语音）。要发音频内容，改用 send-file
+    发音频文件附件。
   - `python3 ilink.py status` — 登录状态与队列积压（不含 token）
   - `python3 ilink.py poll-once` — 单次长轮询（调试用）
 - `tests/test_bridge.py` — 本地模拟服务器测试，不碰真实账号
 - `state/` — session、游标、context_token 缓存、二维码（勿分享、勿提交）
 - `inbox/ outbox/ processed/` — 消息文件队列
+- `inbox_media/` — 收到的图片/语音/文件/视频解密后落盘的位置，
+  文件名 `<message_id>-<item 序号>.<扩展名>`；inbox JSON 的
+  `media_files` 字段列出绝对路径，`text` 里也附了路径行
 - `logs/daemon.log` — daemon 日志
 
 ## 发文件（outbox 格式）
@@ -62,6 +78,29 @@ outbox JSON 除了 `{"to_user_id": ..., "text": ...}`（纯文字）之外，
 - 文件不存在时该条留在 outbox/ 不处理，daemon 会在 stderr 报
   `file not found`，不会移到 processed/。
 - 每日推送（外刊/论文）改发 Word 文档时，就按这个格式写 outbox JSON。
+
+还可以带 `"voice"` 字段发语音（值为本地音频路径，规则同 `"file"`）：
+
+```json
+{"to_user_id": "<owner ilink_user_id>",
+ "text": "给你发条语音",
+ "voice": "/home/hatch/workspace/xxx.mp3"}
+```
+
+发送顺序固定为 text → file → voice，每段成功后在 outbox JSON 里标记
+`_text_sent` / `_file_sent` / `_voice_sent`，失败重试只补没发成的段，
+不会重复发送已成功的段；同一条目的重试间隔至少 45 秒。
+
+## 接收媒体
+
+主人发来的图片、语音、文件、视频会被 daemon 自动从微信 CDN 下载、
+AES-128-ECB 解密并存进 `inbox_media/`（单文件上限 100 MB，与官方一致）。
+下载地址优先用消息里的 `media.full_url`，否则按官方拼法
+`{cdn}/download?encrypted_query_param=...`。密钥编码两种都兼容：图片是
+base64(原始 16 字节)，文件/语音/视频是 base64(32 字符 hex 串)；图片 item
+自带的 `aeskey`（hex）优先。下载失败只记日志，消息照常进 inbox（只有
+占位文本、没有 `media_files`）。图片扩展名按文件头嗅探，判断不了默认
+`.jpg`；文件保留原文件名扩展名；视频存 `.mp4`；语音存原始 `.silk`。
 
 ## Muse 侧接法
 
@@ -86,27 +125,5 @@ outbox JSON 除了 `{"to_user_id": ..., "text": ...}`（纯文字）之外，
   不进记忆、不进任何仓库。
 - 桥只连 `ilinkai.weixin.qq.com`（及扫码重定向给出的腾讯主机）和微信 CDN
   `novac2c.cdn.weixin.qq.com`；文件在本地先 AES-128-ECB 加密再上传，
-  密钥每文件随机生成、与登录 token 无关。收到的图片/文件消息仍只记录
-  占位，不下载。
-
-## 快速开始（从本仓库克隆）
-
-```bash
-git clone https://github.com/lyl20250610/wechat-ilink-bridge.git
-cd wechat-ilink-bridge
-pip install -r requirements.txt   # 只装 qrcode，其余全是标准库
-python3 ilink.py login            # 扫码登录（凭证只存本机 state/session.json）
-python3 ilink.py daemon           # 常驻收发
-python3 ilink.py status           # 查看登录状态与队列
-python3 ilink.py send "你好"      # 主动给主人发一条（需先有缓存的 context_token）
-python3 tests/test_bridge.py      # 本地模拟测试，不碰真实账号
-```
-
-`hooks/wechat-bridge.sh.example` 是 Muse 侧的 hook 示例：每 20 秒拉活
-daemon、发现 inbox 新消息时唤醒 Muse、登录过期时提醒一次。路径按需改。
-
-## 仓库里不包含什么
-
-- `state/`、`inbox/`、`outbox/`、`processed/`、`logs/` 的运行时内容（已 .gitignore）
-- 登录凭证 `session.json`、二维码图片、消息记录 —— 永远不要提交
-- `vendor/`：原先 vendored 的 qrcode 库改为 `requirements.txt` 声明
+  密钥每文件随机生成、与登录 token 无关。收到的媒体按消息自带的密钥在
+  本地解密，只落盘到本机 `inbox_media/`，不外传。
