@@ -149,6 +149,8 @@ class BridgeTest(unittest.TestCase):
         ilink.HEARTBEAT_FILE = os.path.join(ilink.STATE_DIR, "last_poll.txt")
         ilink.CONTEXT_FILE = os.path.join(ilink.STATE_DIR, "context.json")
         ilink.EXPIRED_FLAG = os.path.join(ilink.STATE_DIR, "session_expired")
+        ilink.SENT_LEDGER_FILE = os.path.join(ilink.STATE_DIR,
+                                              "sent_ledger.json")
         # Point the CDN base at the mock server so no real upload happens.
         ilink.CDN_BASE_URL = base
 
@@ -568,6 +570,32 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(sends[0][2]["msg"]["item_list"][0]["type"], 3)
         self.assertEqual(os.listdir(ilink.OUTBOX_DIR), [])
         self.assertIn("out-v1.json", os.listdir(ilink.PROCESSED_DIR))
+
+
+    def test_9f_identical_outbox_entries_send_once(self):
+        # Regression (2026-12-02): one push was written as two outbox
+        # files (UTC vs local timestamp names) and both were sent. The
+        # sent-ledger dedup must deliver the content exactly once and
+        # file the second entry away as deduped.
+        session = ilink.load_session()
+        for name in ("dup-a.json", "dup-b.json"):
+            with open(os.path.join(ilink.OUTBOX_DIR, name), "w") as f:
+                json.dump({"to_user_id": "owner@im.wechat",
+                           "text": "去重测试"}, f)
+        before = len(CAPTURED)
+        self.assertEqual(ilink.flush_outbox(session), 2)
+        sends = [c for c in CAPTURED[before:] if "sendmessage" in c[0]]
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(os.listdir(ilink.OUTBOX_DIR), [])
+        with open(os.path.join(ilink.PROCESSED_DIR,
+                               "out-dup-a.json")) as f:
+            a = json.load(f)
+        with open(os.path.join(ilink.PROCESSED_DIR,
+                               "out-dup-b.json")) as f:
+            b = json.load(f)
+        self.assertNotIn("_deduped", a)
+        self.assertTrue(b.get("_deduped"))
+        self.assertTrue(os.path.exists(ilink.SENT_LEDGER_FILE))
 
 
 if __name__ == "__main__":

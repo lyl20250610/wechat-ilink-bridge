@@ -121,6 +121,9 @@ VOICE_ENCODE_MP3 = 7
 VOICE_SAMPLE_RATE = 24000  # official default for Weixin voice
 CDN_UPLOAD_MAX_RETRIES = 3
 OUTBOX_RETRY_SECS = 45  # min seconds between retries of one outbox reply
+SENT_LEDGER_FILE = os.path.join(STATE_DIR, "sent_ledger.json")
+DEDUP_WINDOW_SECS = 600  # identical outbox entries completed within
+# this window are treated as duplicates of each other and not re-sent
 FIXED_LOGIN_BASE_URL = os.environ.get("ILINK_BASE_URL", DEFAULT_BASE_URL)
 CHANNEL_VERSION = "2.4.10"  # official @tencent-weixin/openclaw-weixin version
 BOT_AGENT = "Muse/1.0 (wechat-ilink-bridge)"
@@ -957,6 +960,37 @@ def _save_outbox_reply(path: str, reply: dict) -> None:
     os.replace(tmp, path)
 
 
+def _outbox_fingerprint(to: str, text: str, file_path,
+                        voice_path) -> str:
+    """Identity of an outbox reply's content, for duplicate detection.
+
+    Two entries written by accident for the same logical message (the
+    2026-12-02 incident: one push written twice under a UTC and a local
+    timestamp filename) share a fingerprint even though their file
+    names differ.
+    """
+    parts = [to or "", text or "",
+             _resolve_outbox_file(file_path) if file_path else "",
+             _resolve_outbox_file(voice_path) if voice_path else ""]
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _load_sent_ledger() -> dict:
+    try:
+        with open(SENT_LEDGER_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_sent_ledger(ledger: dict) -> None:
+    tmp = SENT_LEDGER_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(ledger, f)
+    os.replace(tmp, SENT_LEDGER_FILE)
+
+
 def flush_outbox(session: dict) -> int:
     """Send every outbox/*.json reply. Returns number completed.
 
@@ -976,8 +1010,17 @@ def flush_outbox(session: dict) -> int:
     a later part failed. Retries of an incomplete reply are throttled
     to one attempt per OUTBOX_RETRY_SECS so a flaky connection cannot
     turn into a burst of attempts.
+
+    Completed replies are fingerprinted into state/sent_ledger.json;
+    a fresh entry with the same fingerprint completed within
+    DEDUP_WINDOW_SECS is a duplicate write of the same message and is
+    filed to processed/ without sending (marked "_deduped").
     """
     _ensure_dirs()
+    ledger = _load_sent_ledger()
+    _now0 = time.time()
+    ledger = {k: v for k, v in ledger.items()
+              if _now0 - float(v or 0) < 3600}
     sent = 0
     for name in sorted(os.listdir(OUTBOX_DIR)):
         if not name.endswith(".json"):
@@ -1002,6 +1045,26 @@ def flush_outbox(session: dict) -> int:
                 _resolve_outbox_file(voice_path)):
             print(f"send failed for {name}: voice file not found: "
                   f"{voice_path}", file=sys.stderr)
+            continue
+        # Cross-entry dedup: a fresh entry whose content matches one
+        # completed within DEDUP_WINDOW_SECS is a duplicate write of
+        # the same message, not a new message. File it away without
+        # sending. Entries already part-sent are exempt: they are a
+        # retry in progress, governed by the per-part flags below.
+        fp = _outbox_fingerprint(to, text, file_path, voice_path)
+        fresh = not (reply.get("_text_sent") or reply.get("_file_sent")
+                     or reply.get("_voice_sent"))
+        if fresh and fp in ledger and \
+                time.time() - float(ledger[fp]) < DEDUP_WINDOW_SECS:
+            reply["_deduped"] = True
+            try:
+                _save_outbox_reply(path, reply)
+            except OSError:
+                pass
+            os.replace(path, os.path.join(PROCESSED_DIR, "out-" + name))
+            print(f"deduped duplicate outbox entry {name}",
+                  file=sys.stderr)
+            sent += 1
             continue
         now = time.time()
         if now - float(reply.get("_last_attempt") or 0) < OUTBOX_RETRY_SECS:
@@ -1033,6 +1096,11 @@ def flush_outbox(session: dict) -> int:
         if (not text or reply.get("_text_sent")) and \
                 (not file_path or reply.get("_file_sent")) and \
                 (not voice_path or reply.get("_voice_sent")):
+            ledger[fp] = time.time()
+            try:
+                _save_sent_ledger(ledger)
+            except OSError:
+                pass
             os.replace(path, os.path.join(PROCESSED_DIR, "out-" + name))
             sent += 1
     return sent
